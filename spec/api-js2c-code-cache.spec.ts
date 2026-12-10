@@ -53,14 +53,21 @@ function expectConsumed(status: Status, id: string) {
 // Every Node builtin the process compiled so far must have consumed a cache
 // entry. internal/deps/* (undici, acorn, ...) are deliberately not cached --
 // nothing loads them during startup -- so they are exempt if app code happened
-// to pull one in.
+// to pull one in. The renderer flavor caches only the allowlisted built-ins in
+// build/renderer_code_cache_builtins.txt, so this catches any new startup
+// built-in introduced by a Node.js update.
 function expectNodeBuiltinsConsumed(status: Status, processType: string) {
   const nodeIds = Object.keys(status).filter(
     (id) => !id.startsWith('internal/electron/js2c/') && !id.startsWith('internal/deps/')
   );
   expect(nodeIds.length, `${processType} should have compiled some Node builtins`).toBeGreaterThan(20);
   const notConsumed = nodeIds.filter((id) => !status[id]);
-  expect(notConsumed, `${processType}: Node builtins compiled WITHOUT consuming the code cache`).toEqual([]);
+  const hint =
+    processType === 'renderer'
+      ? ' (update build/renderer_code_cache_builtins.txt via ' +
+        '`node script/generate-renderer-code-cache-profile.mjs --electron <path>`)'
+      : '';
+  expect(notConsumed, `${processType}: Node builtins compiled WITHOUT consuming the code cache${hint}`).toEqual([]);
 }
 
 ifdescribe(isTestingBindingAvailable())('js2c build-time code cache', () => {

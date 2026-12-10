@@ -20,9 +20,12 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "libplatform/libplatform.h"
@@ -97,6 +100,94 @@ bool ShouldCacheNodeBuiltin(std::string_view id) {
          id.substr(0, kDepsPrefix.size()) != kDepsPrefix;
 }
 
+std::string_view TrimAscii(std::string_view sv) {
+  constexpr std::string_view kWhitespace = " \t\r\n";
+  const std::size_t start = sv.find_first_not_of(kWhitespace);
+  if (start == std::string_view::npos)
+    return {};
+  const std::size_t end = sv.find_last_not_of(kWhitespace);
+  return sv.substr(start, end - start + 1);
+}
+
+bool LoadBuiltinsAllowlist(const std::string& path,
+                           std::unordered_set<std::string>* out) {
+  std::ifstream in(path);
+  if (!in) {
+    std::cerr << "cannot open builtins allowlist: " << path << "\n";
+    return false;
+  }
+
+  std::vector<std::pair<std::size_t, std::string>> duplicates;
+  std::string line;
+  std::size_t line_no = 0;
+  while (std::getline(in, line)) {
+    ++line_no;
+    std::string_view sv(line);
+    if (const std::size_t hash = sv.find('#'); hash != std::string_view::npos)
+      sv = sv.substr(0, hash);
+    sv = TrimAscii(sv);
+    if (sv.empty())
+      continue;
+    if (!out->emplace(sv).second)
+      duplicates.emplace_back(line_no, std::string(sv));
+  }
+  if (!in.eof() && in.fail()) {
+    std::cerr << "error reading builtins allowlist: " << path << "\n";
+    return false;
+  }
+  if (!duplicates.empty()) {
+    std::cerr << "duplicate builtin id(s) in allowlist " << path << ":\n";
+    for (const auto& [dup_line, id] : duplicates)
+      std::cerr << "  line " << dup_line << ": " << id << "\n";
+    return false;
+  }
+  if (out->empty()) {
+    std::cerr << "builtins allowlist is empty: " << path << "\n";
+    return false;
+  }
+  return true;
+}
+
+bool ValidateBuiltinsAllowlist(const std::string& path,
+                               const std::unordered_set<std::string>& allowlist,
+                               const node::builtins::BuiltinLoader& loader) {
+  std::unordered_set<std::string> known_ids;
+  for (const auto& id : loader.GetBuiltinIds())
+    known_ids.insert(id);
+
+  std::vector<std::string> unknown_ids;
+  std::vector<std::string> excluded_ids;
+  for (const auto& id : allowlist) {
+    if (!known_ids.contains(id)) {
+      unknown_ids.push_back(id);
+    } else if (!ShouldCacheNodeBuiltin(id)) {
+      excluded_ids.push_back(id);
+    }
+  }
+  if (unknown_ids.empty() && excluded_ids.empty())
+    return true;
+
+  if (!unknown_ids.empty()) {
+    std::sort(unknown_ids.begin(), unknown_ids.end());
+    std::cerr << "unknown builtin id(s) in allowlist " << path
+              << " (not in BuiltinLoader::GetBuiltinIds(); removed or renamed "
+                 "in Node.js?):\n";
+    for (const auto& id : unknown_ids)
+      std::cerr << "  " << id << "\n";
+  }
+  if (!excluded_ids.empty()) {
+    std::sort(excluded_ids.begin(), excluded_ids.end());
+    std::cerr << "excluded builtin id(s) in allowlist " << path
+              << " (internal/electron/js2c/* and internal/deps/* cannot be "
+                 "allowlisted):\n";
+    for (const auto& id : excluded_ids)
+      std::cerr << "  " << id << "\n";
+  }
+  std::cerr << "Regenerate the allowlist with "
+               "script/generate-renderer-code-cache-profile.mjs.\n";
+  return false;
+}
+
 void EmitBytes(std::ofstream& out,
                const std::string& name,
                std::string_view bytes) {
@@ -119,7 +210,8 @@ int main(int argc, char* argv[]) {
     args.emplace_back(argv[i]);
   if (args.size() < 6) {
     std::cerr << "usage: electron_natives_codecache <out.cc> <snapshot_blob> "
-                 "<flavor> <v8_flags> <node_builtins:0|1>\n";
+                 "<flavor> <v8_flags> <node_builtins:0|1> "
+                 "[--builtins-allowlist=<path>]\n";
     return 1;
   }
   const std::string out_path = args[1];
@@ -135,6 +227,38 @@ int main(int argc, char* argv[]) {
   // processes and consume it too), for utility/browser only on builds without
   // a Node snapshot, never for sandbox (no Node environment) or worker.
   const bool with_node_builtins = args[5] == "1";
+
+  std::optional<std::string> allowlist_path;
+  constexpr std::string_view kAllowlistFlag = "--builtins-allowlist=";
+  for (std::size_t i = 6; i < args.size(); ++i) {
+    std::string_view arg(args[i]);
+    if (arg.starts_with(kAllowlistFlag)) {
+      if (allowlist_path.has_value()) {
+        std::cerr << "duplicate flag: --builtins-allowlist\n";
+        return 1;
+      }
+      arg.remove_prefix(kAllowlistFlag.size());
+      if (arg.empty()) {
+        std::cerr << "empty path for --builtins-allowlist\n";
+        return 1;
+      }
+      allowlist_path = std::string(arg);
+    } else {
+      std::cerr << "unknown argument: " << arg << "\n";
+      return 1;
+    }
+  }
+
+  std::optional<std::unordered_set<std::string>> allowlist;
+  if (allowlist_path.has_value()) {
+    if (!with_node_builtins) {
+      std::cerr << "--builtins-allowlist requires <node_builtins> to be 1\n";
+      return 1;
+    }
+    allowlist.emplace();
+    if (!LoadBuiltinsAllowlist(*allowlist_path, &*allowlist))
+      return 1;
+  }
 
   const char* flavor_fn = FlavorFn(flavor);
   if (!flavor_fn) {
@@ -183,6 +307,11 @@ int main(int argc, char* argv[]) {
   const node::SnapshotData* node_sd =
       node::SnapshotBuilder::GetEmbeddedSnapshotData();
   const bool from_node_snapshot = node_sd != nullptr;
+  if (allowlist.has_value() && from_node_snapshot) {
+    std::cerr << "--builtins-allowlist is not supported with an embedded Node "
+                 "snapshot\n";
+    return 1;
+  }
   if (from_node_snapshot)
     node::SnapshotBuilder::InitializeIsolateParams(node_sd, &create_params);
 
@@ -252,21 +381,49 @@ int main(int argc, char* argv[]) {
     // against the plain v8 context snapshot has to carry them.
     if (with_node_builtins && !from_node_snapshot) {
       node::builtins::BuiltinLoader node_loader;
+      if (allowlist.has_value() &&
+          !ValidateBuiltinsAllowlist(*allowlist_path, *allowlist,
+                                     node_loader)) {
+        return 1;
+      }
       std::vector<node::builtins::CodeCacheInfo> node_caches;
       if (!node_loader.CompileAllBuiltinsAndCopyCodeCache(
               context, /*eager_builtins=*/{}, &node_caches)) {
         std::cerr << "compiling Node builtins failed\n";
         return 1;
       }
+      std::size_t kept_count = 0;
+      std::size_t kept_bytes = 0;
+      std::size_t dropped_count = 0;
+      std::size_t dropped_bytes = 0;
       for (const auto& info : node_caches) {
         // (The internal/electron/js2c/* ids are registered as builtins too; the
         // ones this flavor needs were compiled above with their real
         // parameters.)
         if (!ShouldCacheNodeBuiltin(info.id))
           continue;
+        if (allowlist.has_value() && !allowlist->contains(info.id)) {
+          ++dropped_count;
+          dropped_bytes += info.data.length;
+          continue;
+        }
+        ++kept_count;
+        kept_bytes += info.data.length;
         caches.emplace_back(
             info.id, std::vector<uint8_t>(info.data.data,
                                           info.data.data + info.data.length));
+      }
+      if (allowlist.has_value() && kept_count != allowlist->size()) {
+        std::cerr << "allowlist expected " << allowlist->size()
+                  << " Node builtins, but only " << kept_count
+                  << " produced code cache entries\n";
+        return 1;
+      }
+      if (allowlist.has_value()) {
+        std::cerr << "electron_natives_codecache[" << flavor << "]: kept "
+                  << kept_count << "/" << (kept_count + dropped_count)
+                  << " Node builtins (" << kept_bytes << " bytes), dropped "
+                  << dropped_count << " (" << dropped_bytes << " bytes)\n";
       }
     }
   }
